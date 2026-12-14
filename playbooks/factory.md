@@ -23,6 +23,10 @@ Deine Umgebung:
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
 8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden.
+9. **Claude-Modelle nie mit Versionsnummer aufrufen.** Modell-IDs aus deinem Training (z. B. `claude-sonnet-4-5`) sind oft schon abgeschaltet und liefern `not_found_error`.
+   - Brauchst du Claude für ein Hilfsskript, einen Test oder eine Datenprüfung, nimm die CLI mit Alias: `claude -p "<Aufgabe>" --model sonnet` (oder `opus`, `haiku`). Die Aliase zeigen immer auf das aktuelle Modell.
+   - Geht es nur per SDK oder HTTP, schreib keine ID fest, sondern ermittle sie zur Laufzeit über die Models API (`GET /v1/models`, neueste Modelle zuerst): erste ID mit dem Präfix `claude-sonnet-` (bzw. `claude-opus-`, `claude-haiku-`).
+   - Soll das Produkt selbst Claude aufrufen, legst du die Modellwahl per Rückfrage (Regel 3) dem Menschen vor.
 
 ## Phase „Prüfung"
 
