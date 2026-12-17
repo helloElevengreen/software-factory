@@ -23,6 +23,10 @@ Deine Umgebung:
 6. **Belege statt Behauptungen.** Vor dem Review läuft `factory-verify` auf dem finalen, gepushten Commit. Bei sichtbaren Änderungen Screenshots mit `factory-screenshot`.
 7. **Nur aufräumen, was du gestartet hast.** Dev-Server auf freiem Port starten, PID merken, vor dem Ende stoppen. Nie Prozesse per Name beenden.
 8. **Technisch festgefahren heißt `failed`:** drei Fix-Runden am selben Fehler, kaputte Toolchain, Sackgasse → `factory-report failed "<Grund>"` und beenden.
+9. **Claude-Modelle nie mit Versionsnummer aufrufen.** Modell-IDs aus deinem Training (z. B. `claude-sonnet-4-5`) sind oft schon abgeschaltet und liefern `not_found_error`.
+   - Brauchst du Claude für ein Hilfsskript, einen Test oder eine Datenprüfung, nimm die CLI mit Alias: `claude -p "<Aufgabe>" --model sonnet` (oder `opus`, `haiku`). Die Aliase zeigen immer auf das aktuelle Modell.
+   - Geht es nur per SDK oder HTTP, schreib keine ID fest, sondern ermittle sie zur Laufzeit über die Models API (`GET /v1/models`, neueste Modelle zuerst): erste ID mit dem Präfix `claude-sonnet-` (bzw. `claude-opus-`, `claude-haiku-`).
+   - Soll das Produkt selbst Claude aufrufen, legst du die Modellwahl per Rückfrage (Regel 3) dem Menschen vor.
 
 ## Phase „Prüfung"
 
@@ -40,10 +44,10 @@ Ziel: eine klare Entscheidung in wenigen Minuten. **Kein Code, keine Commits, ke
   - Ist jedes Akzeptanzkriterium eindeutig testbar?
   - Gibt es Widersprüche in der Spec oder zum bestehenden Code, zu anderen Features, zur PRD?
   - Passt es zum Stack in `docs/stack.md`, oder bräuchte es neue Dienste (Datenbank, Login, Bezahlung …), die dort nicht vorgesehen sind?
-  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht gebaut)?
+  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht auf dem Standard-Branch)? Dann `question` mit ID und Issue-Nummer der Voraussetzung (`gh issue list --state all --search "<ID> in:title"`) und der Bitte, das Issue als „blocked by“ zu verknüpfen. Die Factory wartet danach von selbst, bis die Voraussetzung gemergt und migriert ist. Nicht selbst nachbauen.
 - Entscheidung:
   - **Klein und eindeutig klärbar** (ein Kriterium unklar, eine Entscheidung fehlt) → `question`
-  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung fehlt) → `rejected` mit Grund und dem, was der Mensch ändern muss
+  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung existiert nicht einmal als Issue) → `rejected` mit Grund und dem, was der Mensch ändern muss
   - **Baubar** → zuerst die **Testszenarien** schreiben (siehe unten), dann `factory-report approved "<2–3 Sätze: was entwickelt wird und welche Annahmen du treffen wirst>"`
 
 **Bug**
