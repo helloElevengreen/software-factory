@@ -44,10 +44,10 @@ Ziel: eine klare Entscheidung in wenigen Minuten. **Kein Code, keine Commits, ke
   - Ist jedes Akzeptanzkriterium eindeutig testbar?
   - Gibt es Widersprüche in der Spec oder zum bestehenden Code, zu anderen Features, zur PRD?
   - Passt es zum Stack in `docs/stack.md`, oder bräuchte es neue Dienste (Datenbank, Login, Bezahlung …), die dort nicht vorgesehen sind?
-  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht gebaut)?
+  - Fehlen Voraussetzungen (ein Feature, das die Spec braucht, ist noch nicht auf dem Standard-Branch)? Dann `question` mit ID und Issue-Nummer der Voraussetzung (`gh issue list --state all --search "<ID> in:title"`) und der Bitte, das Issue als „blocked by“ zu verknüpfen. Die Factory wartet danach von selbst, bis die Voraussetzung gemergt und migriert ist. Nicht selbst nachbauen.
 - Entscheidung:
   - **Klein und eindeutig klärbar** (ein Kriterium unklar, eine Entscheidung fehlt) → `question`
-  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung fehlt) → `rejected` mit Grund und dem, was der Mensch ändern muss
+  - **Grundlegend nicht baubar**, die Spec muss überarbeitet werden (widersprüchlich, nicht testbar, außerhalb des Stacks, Voraussetzung existiert nicht einmal als Issue) → `rejected` mit Grund und dem, was der Mensch ändern muss
   - **Baubar** → zuerst die **Testszenarien** schreiben (siehe unten), dann `factory-report approved "<2–3 Sätze: was entwickelt wird und welche Annahmen du treffen wirst>"`
 
 **Bug**

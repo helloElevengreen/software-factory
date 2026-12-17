@@ -32,6 +32,10 @@ export type Config = {
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */
   preview?: { host: string; domain?: string; password: string; max?: number; memory?: string };
+  /** Ordner mit Datenbank-Migrationen. Ändert der PR einer Voraussetzung dort etwas, wartet ein abhängiges Issue zusätzlich auf das Label `migratedLabel`. */
+  migrationPaths?: string[];
+  /** Label, das ein Mensch nach dem Ausführen der Migrationen an das Issue der Voraussetzung setzt. Standard: "migriert" */
+  migratedLabel?: string;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -206,6 +210,60 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
   const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
   return prs[0] as { number: number; url: string; state: string } | undefined;
+}
+
+// ---------- Abhängigkeiten (GitHub "blocked by") ----------
+// Ein Issue startet erst, wenn jede Voraussetzung gemergt ist und, falls ihr PR Migrationen enthält,
+// ein Mensch sie nach dem Ausführen mit dem Label "migriert" markiert hat. Die Factory weiß sonst nicht, ob TEST schon das neue Schema hat.
+
+export type Blocker = { number: number; title: string; state: string; state_reason?: string | null; labels: { name: string }[] };
+const DEFAULT_MIGRATION_PATHS = ["drizzle/migrations/", "supabase/migrations/"];
+
+/** Warum diese Voraussetzung noch nicht erfüllt ist, oder null. `touchesMigrations`: Enthält ihr gemergter PR Migrationen? */
+export function blockerReason(cfg: Config, b: Blocker, touchesMigrations: boolean): string | null {
+  const names = b.labels.map((l) => l.name);
+  const label = `#${b.number} ${b.title}`;
+  if (b.state !== "closed") return `${label}: noch nicht fertig`;
+  if (b.state_reason === "not_planned") return `${label}: ohne Umsetzung geschlossen, bitte Abhängigkeit prüfen`;
+  if (names.some((n) => n.startsWith("factory:")) && !names.includes("factory:done")) return `${label}: geschlossen, aber nicht gemergt`;
+  if (touchesMigrations && !names.includes(cfg.migratedLabel ?? "migriert"))
+    return `${label}: gemergt, Migration auf TEST noch nicht bestätigt (Label \`${cfg.migratedLabel ?? "migriert"}\` fehlt)`;
+  return null;
+}
+
+/** Offene Voraussetzungen eines Issues als lesbare Zeilen. Leere Liste = darf starten. */
+async function openBlockers(cfg: Config, repo: string, n: number): Promise<string[]> {
+  const blockers: Blocker[] = JSON.parse(await gh(["api", `repos/${repo}/issues/${n}/dependencies/blocked_by`]) || "[]");
+  const reasons: string[] = [];
+  for (const b of blockers) {
+    let touches = false;
+    if (b.state === "closed") {
+      const pr = await findPr(repo, b.number, "merged");
+      if (pr) {
+        const files = (await gh(["pr", "diff", String(pr.number), "-R", repo, "--name-only"])).split("\n");
+        const paths = cfg.migrationPaths ?? DEFAULT_MIGRATION_PATHS;
+        touches = files.some((f) => paths.some((p) => f.startsWith(p)));
+      }
+    }
+    const reason = blockerReason(cfg, b, touches);
+    if (reason) reasons.push(reason);
+  }
+  return reasons;
+}
+
+const WAITING = "<!-- software-factory-wartet -->";
+/** Text des Wartehinweises. Er wird nur neu gepostet, wenn sich die Gründe ändern. */
+export function waitingText(reasons: string[]): string {
+  return `${WAITING}\n### ⏸️ Wartet auf eine Voraussetzung\n\n${reasons.map((r) => `- ${r}`).join("\n")}\n\n` +
+    `_Die Factory startet von selbst, sobald alle Voraussetzungen gemergt und ihre Migrationen auf TEST ausgeführt sind. Bis dahin arbeitet sie an anderen Issues weiter._`;
+}
+
+async function noteWaiting(repo: string, issue: Issue, reasons: string[]) {
+  const text = waitingText(reasons);
+  const last = [...issue.comments].reverse().find((c) => loginOf(c) === FACTORY_LOGIN && c.body.includes(WAITING));
+  if (last?.body.trim() === text.trim()) return;
+  await gh(["issue", "comment", String(issue.number), "-R", repo, "--body-file", "-"], text);
+  log("job:waiting", { repo, issue: issue.number, reasons });
 }
 
 // ---------- Board (GitHub Projects, optional) ----------
@@ -727,6 +785,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (!phase) continue;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
+    // Vor jeder Prüfung und vor dem Bau nach Freigabe: Voraussetzungen erfüllt? Sonst warten, der Platz bleibt für andere frei.
+    // Auch nach einer Antwort auf eine Rückfrage ("ist jetzt verknüpft") wird erst wieder geprüft, wenn die Voraussetzung fertig ist.
+    if (phase === "check" || (current === "approved" && mode === "new")) {
+      let reasons: string[];
+      try { reasons = await openBlockers(cfg, repo, issue.number); }
+      catch (e) { log("blockers:error", { repo, issue: issue.number, error: String(e) }); continue; }
+      if (reasons.length) { await noteWaiting(repo, issue, reasons); continue; }
+    }
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
