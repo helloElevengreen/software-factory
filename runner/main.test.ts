@@ -258,3 +258,99 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
   const posted = calls.map((x) => x.stdin).join("\n");
   assert.ok(!posted.includes("GEHEIM"));
 });
+
+// ---------- Merge-Warteschlange (merge.ts) ----------
+
+import { analyzeSql, approvedBy, classify, mergeReworks, renumber, sha256, stripSql } from "./merge.ts";
+
+test("analyzeSql: neue Tabelle mit eigenen Regeln läuft durch", () => {
+  const a = analyzeSql(`CREATE TABLE IF NOT EXISTS public.fan_trips (id uuid primary key, club_id uuid);
+ALTER TABLE public.fan_trips ENABLE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS "Clubs read own" ON public.fan_trips;
+CREATE POLICY "Clubs read own" ON public.fan_trips FOR SELECT USING (club_id = auth_club());
+GRANT SELECT, INSERT ON public.fan_trips TO authenticated;
+INSERT INTO factors (key, value) VALUES ('ausgaben-x', 1.2) ON CONFLICT DO NOTHING;`);
+  assert.deepEqual(a.critical, []);
+  assert.deepEqual(a.gray, []);
+});
+
+test("analyzeSql: Löschungen und Regeln auf bestehenden Tabellen gehen an Menschen", () => {
+  assert.ok(analyzeSql("ALTER TABLE clubs DROP COLUMN legacy;").critical.length);
+  assert.ok(analyzeSql("DELETE FROM factors WHERE year < 2020;").critical.length);
+  assert.ok(analyzeSql("TRUNCATE survey_answers;").critical.length);
+  assert.ok(analyzeSql(`CREATE POLICY "x" ON public.clubs FOR SELECT USING (true);`).critical.length);
+  assert.ok(analyzeSql(`DROP POLICY IF EXISTS "x" ON clubs;`).critical.length);
+  assert.ok(analyzeSql(`ALTER TABLE clubs DISABLE ROW LEVEL SECURITY;`).critical.length);
+});
+
+test("analyzeSql: Graubereich für security definer, Grants auf Bestehendes, UPDATE", () => {
+  assert.ok(analyzeSql(`CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE sql SECURITY DEFINER AS $$ select 1 $$;`).gray.length);
+  assert.ok(analyzeSql(`GRANT SELECT ON public.clubs TO anon;`).gray.length);
+  assert.ok(analyzeSql(`GRANT EXECUTE ON FUNCTION public.f() TO authenticated;`).gray.length);
+  assert.ok(analyzeSql(`UPDATE factors SET category = '3.1_ausgaben' WHERE key LIKE 'ausgaben-%';`).gray.length);
+  assert.deepEqual(analyzeSql(`UPDATE factors SET category = '3.1_ausgaben';`).critical, []);
+});
+
+test("analyzeSql: Wörter in Kommentaren und Texten zählen nicht", () => {
+  const a = analyzeSql(`-- DROP TABLE clubs\n/* delete from x */\nINSERT INTO notes(t) VALUES ('drop table clubs; delete from y');`);
+  assert.deepEqual(a, { critical: [], gray: [] });
+  assert.ok(!stripSql("select 'DROP TABLE'").includes("drop"));
+});
+
+test("classify: Stufen frei, Graubereich, Mensch", () => {
+  const add = (sql: string) => ({ files: [{ filename: "drizzle/migrations/0066_x.sql", status: "added" }], sql: { "drizzle/migrations/0066_x.sql": sql } });
+  let x = add("CREATE TABLE t(id int);");
+  assert.equal(classify([...x.files, { filename: "src/routes/fans.tsx", status: "modified", patch: "+const a = 1" }], x.sql).level, "safe");
+  x = add("UPDATE factors SET v = 1;");
+  assert.equal(classify(x.files, x.sql).level, "gray");
+  x = add("DELETE FROM factors;");
+  assert.equal(classify(x.files, x.sql).level, "human");
+  assert.equal(classify([{ filename: "drizzle/migrations/0040_alt.sql", status: "modified" }], {}).level, "human");
+  assert.equal(classify([{ filename: "AGENTS.md", status: "modified" }], {}).level, "human");
+  assert.equal(classify([{ filename: "src/lib/auth-guard.ts", status: "modified", patch: "+x" }], {}).level, "gray");
+  assert.equal(classify([{ filename: "src/lib/x.ts", status: "modified", patch: "+createClient(url, SUPABASE_SERVICE_ROLE_KEY)" }], {}).level, "gray");
+});
+
+test("approvedBy: Approve oder /freigabe nach dem letzten Commit, nicht vom Factory-Login", () => {
+  const appr = ["andreas86viacero", "maelcorboz"];
+  const at = "2026-12-18T10:00:00Z";
+  const rev = (login: string, state: string, t: string) => ({ author: { login }, state, submittedAt: t });
+  assert.equal(approvedBy(appr, "helloElevengreen", at, [rev("maelcorboz", "APPROVED", "2026-12-18T11:00:00Z")], []), "maelcorboz");
+  assert.equal(approvedBy(appr, "helloElevengreen", at, [rev("maelcorboz", "APPROVED", "2026-12-18T09:00:00Z")], []), null);
+  assert.equal(approvedBy(appr, "helloElevengreen", at, [rev("fremd", "APPROVED", "2026-12-18T11:00:00Z")], []), null);
+  assert.equal(approvedBy(appr, "helloElevengreen", at, [], [{ author: { login: "Andreas86Viacero" }, body: " /freigabe passt", createdAt: "2026-12-18T12:00:00Z" }]), "Andreas86Viacero");
+  assert.equal(approvedBy([...appr, "helloElevengreen"], "helloElevengreen", at, [], [{ author: { login: "helloElevengreen" }, body: "/freigabe", createdAt: "2026-12-18T12:00:00Z" }]), null);
+});
+
+test("renumber: setzt PR-Migrationen hinter main", () => {
+  const e = (idx: number, tag: string, when: number) => ({ idx, version: "7", when, tag, breakpoints: true });
+  const main = { version: "7", dialect: "postgresql", entries: [e(65, "0065_a", 1000), e(66, "0066_main", 2000)] };
+  const pr = { entries: [e(65, "0065_a", 1000), e(66, "0066_mein", 1500)] };
+  const r = renumber(main, pr, [{ tag: "0066_mein", sql: "select 1", snapshot: "{}" }]);
+  assert.equal(r.changed, true);
+  assert.equal(r.migrations[0].tag, "0067_mein");
+  assert.deepEqual(r.journal.entries.map((x) => x.tag), ["0065_a", "0066_main", "0067_mein"]);
+  assert.ok(r.journal.entries[2].when > 2000);
+  assert.equal(r.journal.dialect, "postgresql");
+  assert.equal(main.entries.length, 2); // main unverändert
+  const same = renumber(main, null, [{ tag: "0067_x", sql: "", snapshot: null }]);
+  assert.equal(same.changed, false);
+});
+
+test("sha256 wie drizzle (Hex über UTF-8)", () => {
+  assert.equal(sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+});
+
+test("mergeReworks und reworksSinceApproval trennen Merge- und Abnahme-Rückgaben", () => {
+  setFactoryLogin("factory-bot");
+  const f = (b: string) => c("factory-bot", b);
+  const i = issue([f("<!-- software-factory:approved:check -->"), f("<!-- software-factory:rework:accept -->"), f("<!-- software-factory:rework:merge -->"), f("<!-- software-factory:rework:merge -->")]);
+  assert.equal(mergeReworks(i, "<!-- software-factory:", "factory-bot"), 2);
+  assert.equal(reworksSinceApproval(i), 1);
+});
+
+test("/freigabe ist kein Änderungswunsch", () => {
+  setFactoryLogin("factory-bot");
+  const i = issue([c("factory-bot", "<!-- software-factory:review:accept -->"), c("maelcorboz", "/freigabe")]);
+  assert.equal(humanCommentsSinceFactory(cfg({ allowedUsers: ["maelcorboz"] }), i).length, 0);
+});
