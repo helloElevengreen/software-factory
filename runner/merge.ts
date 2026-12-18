@@ -367,7 +367,7 @@ export async function mergeQueue(ctx: Ctx, cfg: Cfg, repo: string, issues: Issue
     if (!st || st.sha !== pr.headRefOid) {
       const files: PrFile[] = (await ctx.gh(["api", "--paginate", `repos/${repo}/pulls/${pr.number}/files`, "--jq", ".[] | {filename, status, patch} | @json"]))
         .split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
-      if (migrationPr && files.some((f) => !f.filename.startsWith(migDir + "/"))) {
+      if (migrationPr && files.some((f) => !f.filename.startsWith(migDir + "/") && !/^(tests?|__tests__)\//.test(f.filename))) {
         ctx.log("merge:skip", { repo, pr: pr.number, reason: "Migrations-PR enthält mehr als Migrationen" });
         continue;
       }
