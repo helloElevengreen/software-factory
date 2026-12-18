@@ -261,7 +261,7 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
 
 // ---------- Merge-Warteschlange (merge.ts) ----------
 
-import { analyzeSql, approvedBy, classify, mergeReworks, renumber, sha256, stripSql } from "./merge.ts";
+import { analyzeSql, approvedBy, classify, latestApproval, mergeIndex, mergeReworks, prFingerprint, renumber, sha256, stripSql } from "./merge.ts";
 
 test("analyzeSql: neue Tabelle mit eigenen Regeln läuft durch", () => {
   const a = analyzeSql(`CREATE TABLE IF NOT EXISTS public.fan_trips (id uuid primary key, club_id uuid);
@@ -353,4 +353,31 @@ test("/freigabe ist kein Änderungswunsch", () => {
   setFactoryLogin("factory-bot");
   const i = issue([c("factory-bot", "<!-- software-factory:review:accept -->"), c("maelcorboz", "/freigabe")]);
   assert.equal(humanCommentsSinceFactory(cfg({ allowedUsers: ["maelcorboz"] }), i).length, 0);
+});
+
+test("mergeIndex: Stand von main plus geänderte und neue Zeilen des PRs", () => {
+  const base = "| ID | Titel | Status |\n|---|---|---|\n| FEAT-1 | A | Planned |\n| FEAT-2 | B | Planned |\n| BUG-1 | X | offen |";
+  const ours = "| ID | Titel | Status |\n|---|---|---|\n| FEAT-1 | A | Fertig |\n| FEAT-2 | B | Planned |\n| BUG-1 | X | offen |";
+  const theirs = "| ID | Titel | Status |\n|---|---|---|\n| FEAT-1 | A | Planned |\n| FEAT-2 | B | Fertig |\n| FEAT-3 | C | Planned |\n| BUG-1 | X | offen |";
+  assert.equal(mergeIndex(base, ours, theirs), "| ID | Titel | Status |\n|---|---|---|\n| FEAT-1 | A | Fertig |\n| FEAT-2 | B | Fertig |\n| FEAT-3 | C | Planned |\n| BUG-1 | X | offen |");
+  const oursNew = base + "\n| BUG-2 | Y | offen |";
+  assert.match(mergeIndex(base, oursNew, theirs), /\| BUG-1 \| X \| offen \|\n\| BUG-2 \| Y \| offen \|$/);
+  const oursFeat = base.replace("| BUG-1", "| FEAT-4 | D | Planned |\n| BUG-1");
+  assert.match(mergeIndex(base, oursFeat, theirs), /FEAT-3 \| C \| Planned \|\n\| FEAT-4 \| D \| Planned \|\n\| BUG-1/);
+});
+
+test("latestApproval und prFingerprint: Freigabe bleibt bei reinem Einholen von main", () => {
+  const appr = ["andreas86viacero", "maelcorboz"];
+  const a = latestApproval(appr, "helloElevengreen",
+    [{ author: { login: "maelcorboz" }, state: "APPROVED", submittedAt: "2026-12-18T09:00:00Z" }],
+    [{ author: { login: "andreas86viacero" }, body: "/freigabe", createdAt: "2026-12-18T10:00:00Z" }, { author: { login: "fremd" }, body: "/freigabe", createdAt: "2026-12-18T11:00:00Z" }]);
+  assert.deepEqual(a, { login: "andreas86viacero", at: "2026-12-18T10:00:00Z" });
+  const d = (mig: string, index: string, code: string, hunk: string) =>
+    `diff --git a/src/x.ts b/src/x.ts\nindex 1..2 100644\n--- a/src/x.ts\n+++ b/src/x.ts\n${hunk}\n ctx\n-alt\n+${code}\n` +
+    `diff --git a/features/INDEX.md b/features/INDEX.md\n--- a/features/INDEX.md\n+++ b/features/INDEX.md\n@@ -1 +1 @@\n-x\n+${index}\n` +
+    `diff --git a/drizzle/migrations/${mig}_neu.sql b/drizzle/migrations/${mig}_neu.sql\nnew file mode 100644\n--- /dev/null\n+++ b/drizzle/migrations/${mig}_neu.sql\n@@ -0,0 +1 @@\n+create table t();\n` +
+    `diff --git a/drizzle/migrations/meta/_journal.json b/drizzle/migrations/meta/_journal.json\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-${mig}\n+${mig}x\n`;
+  const f1 = prFingerprint(d("0066", "FEAT-1 Review", "neu", "@@ -1,2 +1,2 @@"));
+  assert.equal(prFingerprint(d("0068", "FEAT-1 Fertig", "neu", "@@ -9,2 +9,2 @@")), f1);
+  assert.notEqual(prFingerprint(d("0066", "FEAT-1 Review", "anders", "@@ -1,2 +1,2 @@")), f1);
 });

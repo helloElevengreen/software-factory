@@ -160,6 +160,69 @@ export function approvedBy(
   return c ? c.author!.login : null;
 }
 
+/** Jüngste Freigabe einer berechtigten Person, egal ob vor oder nach dem letzten Commit. */
+export function latestApproval(
+  approvers: string[], factoryLogin: string,
+  reviews: { author: { login: string } | null; state: string; submittedAt: string }[], comments: Comment[],
+): { login: string; at: string } | null {
+  const ok = (login?: string) => !!login && login.toLowerCase() !== factoryLogin.toLowerCase() && approvers.some((a) => a.toLowerCase() === login.toLowerCase());
+  const all = [
+    ...reviews.filter((r) => r.state === "APPROVED" && ok(r.author?.login)).map((r) => ({ login: r.author!.login, at: r.submittedAt })),
+    ...comments.filter((c) => /^\/freigabe\b/i.test(c.body.trim()) && ok(c.author?.login)).map((c) => ({ login: c.author!.login, at: c.createdAt })),
+  ].sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return all.at(-1) ?? null;
+}
+
+/**
+ * Fingerabdruck des Inhalts eines PRs (Diff gegen main). Unberücksichtigt bleibt, was beim Einholen von main
+ * ohnehin neu entsteht: features/INDEX.md, Journal und Snapshots der Migrationen, die Nummer im Migrationsnamen,
+ * Zeilennummern und Kontextzeilen. Gleicher Fingerabdruck = gleicher Inhalt, eine Freigabe bleibt gültig.
+ */
+export function prFingerprint(diff: string, migDir = "drizzle/migrations"): string {
+  const files: string[][] = [];
+  let cur: string[] | null = null;
+  for (const line of diff.split("\n")) {
+    const m = line.match(/^diff --git a\/(\S+) b\/(\S+)/);
+    if (m) {
+      const path = m[2];
+      const skip = path === INDEX_PATH || path.startsWith(`${migDir}/meta/`);
+      cur = skip ? null : [`F ${path.startsWith(migDir + "/") ? path.replace(/\/\d{4}_/, "/") : path}`];
+      if (cur) files.push(cur);
+      continue;
+    }
+    if (!cur) continue;
+    if (/^(\+\+\+|---) /.test(line)) continue;
+    if (line.startsWith("+") || line.startsWith("-")) cur.push(line);
+  }
+  return sha256(files.map((f) => f.join("\n")).sort().join("\n\n"));
+}
+
+// ---------- features/INDEX.md ----------
+
+export const INDEX_PATH = "features/INDEX.md";
+const indexKey = (l: string) => l.match(/^\|\s*((?:FEAT|BUG|TASK|PROJ)-\d+)\s*\|/)?.[1] ?? null;
+
+/**
+ * Löst einen Konflikt in features/INDEX.md: Der Stand von main gilt, die Zeilen, die der PR geändert oder neu
+ * angelegt hat, werden je ID übernommen (ersetzt oder nach der letzten Zeile gleichen Typs eingefügt).
+ */
+export function mergeIndex(base: string, ours: string, theirs: string): string {
+  const baseLines = new Set(base.split("\n"));
+  const out = theirs.split("\n");
+  for (const line of ours.split("\n")) {
+    const key = indexKey(line);
+    if (!key || baseLines.has(line)) continue;
+    const at = out.findIndex((l) => indexKey(l) === key);
+    if (at >= 0) { out[at] = line; continue; }
+    const type = key.split("-")[0] + "-";
+    let sameType = -1, anyRow = -1;
+    out.forEach((l, i) => { const k = indexKey(l); if (k) { anyRow = i; if (k.startsWith(type)) sameType = i; } });
+    const pos = sameType >= 0 ? sameType : anyRow;
+    if (pos >= 0) out.splice(pos + 1, 0, line); else out.push(line);
+  }
+  return out.join("\n");
+}
+
 // ---------- Migrationen umnummerieren ----------
 
 export type JournalEntry = { idx: number; version: string; when: number; tag: string; breakpoints: boolean };
@@ -390,11 +453,22 @@ export async function mergeQueue(ctx: Ctx, cfg: Cfg, repo: string, issues: Issue
       const lastCommitAt = v.commits.at(-1)?.committedDate ?? "1970-01-01T00:00:00Z";
       approver = approvedBy(approvers, ctx.factoryLogin, lastCommitAt, v.reviews ?? [], v.comments ?? []);
       if (!approver) {
+        // Freigabe vor dem letzten Commit: bleibt gültig, wenn sich am Inhalt des PRs nichts geändert hat (nur main eingeholt)
+        const a = latestApproval(approvers, ctx.factoryLogin, v.reviews ?? [], v.comments ?? []);
+        const approvedSha = a && (v.commits as { oid: string; committedDate: string }[]).filter((c) => Date.parse(c.committedDate) <= Date.parse(a.at)).at(-1)?.oid;
+        if (a && approvedSha && approvedSha !== pr.headRefOid) {
+          const diffOf = (sha: string) => ctx.gh(["api", "-H", "Accept: application/vnd.github.diff", `repos/${repo}/compare/main...${sha}`]);
+          const same = await Promise.all([diffOf(approvedSha), diffOf(pr.headRefOid)])
+            .then(([d1, d2]) => prFingerprint(d1, migDir) === prFingerprint(d2, migDir), () => false);
+          if (same) { approver = a.login; ctx.log("merge:approval-kept", { repo, pr: pr.number, approver, approvedSha }); }
+        }
+      }
+      if (!approver) {
         if (!st.asked) {
           const why = st.level === "gray" ? `\n\n**Sicherheitsreview (KI):** ${st.why}` : "";
           await ctx.gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
             `${ctx.mark}freigabe -->\n### 🔐 Freigabe nötig vor dem automatischen Merge\n\nDieser PR berührt Rechte, Sicherheitsregeln oder löscht Daten:\n\n${st.reasons.map((r) => `- ${r}`).join("\n")}${why}\n\n` +
-            `Eine Freigabe reicht (${approvers.map((a) => `@${a}`).join(" oder ")}): **Approve** im PR oder Kommentar \`/freigabe\` hier im PR. Danach merged die Factory und führt die Migrationen gegen TEST aus.\n\n_Ein neuer Commit auf dem Branch braucht eine neue Freigabe._`);
+            `Eine Freigabe reicht (${approvers.map((a) => `@${a}`).join(" oder ")}): **Approve** im PR oder Kommentar \`/freigabe\` hier im PR. Danach merged die Factory und führt die Migrationen gegen TEST aus.\n\n_Ändert ein neuer Commit den Inhalt des PRs, braucht er eine neue Freigabe. Reines Einholen von main zählt nicht._`);
           st.asked = true;
           saveState(cfg, state);
         }
@@ -462,7 +536,14 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
   if (!upToDate) {
     await git(["merge", "--no-edit", "--no-commit", "origin/main"]).catch(() => {});
     const conflicts = (await git(["diff", "--name-only", "--diff-filter=U"])).trim().split("\n").filter(Boolean);
-    const bad = conflicts.filter((f) => !f.startsWith(migDir + "/"));
+    if (conflicts.includes(INDEX_PATH)) {
+      // Feature-Liste: Stand von main plus die Zeilen dieses PRs
+      const stage = (n: number) => git(["show", `:${n}:${INDEX_PATH}`]).catch(() => "");
+      writeFileSync(join(dir, INDEX_PATH), mergeIndex(await stage(1), await stage(2), await stage(3)));
+      await git(["add", "--", INDEX_PATH]);
+      ctx.log("merge:index-resolved", { repo, pr: pr.number });
+    }
+    const bad = conflicts.filter((f) => !f.startsWith(migDir + "/") && f !== INDEX_PATH);
     if (bad.length) {
       await git(["merge", "--abort"]).catch(() => {});
       return rework(ctx, cfg, repo, issue, `Merge-Konflikt mit main in: ${bad.map((f) => `\`${f}\``).join(", ")}.`);
