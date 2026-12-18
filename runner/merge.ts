@@ -185,7 +185,7 @@ export function renumber(main: Journal, pr: Journal | null, migs: PrMigration[])
 
 // ---------- Zustand ----------
 
-type PrState = { sha: string; level: Level; reasons: string[]; verdict?: "sicher" | "menschen"; why?: string; asked?: boolean };
+type PrState = { sha: string; level: Level; reasons: string[]; verdict?: "sicher" | "menschen"; why?: string; asked?: boolean; retryAt?: number };
 function loadState(cfg: Cfg): Record<string, PrState> {
   try { return JSON.parse(readFileSync(stateFile(cfg), "utf8")); } catch { return {}; }
 }
@@ -402,7 +402,9 @@ export async function mergeQueue(ctx: Ctx, cfg: Cfg, repo: string, issues: Issue
       }
     }
     if (slots.free <= 0) { ctx.log("merge:waiting-slot", { repo, pr: pr.number }); return; }
-    await mergeOne(ctx, cfg, repo, issue, pr, st, approver, migrationPr);
+    if (st.retryAt && st.retryAt > Date.now()) continue;
+    const r = await mergeOne(ctx, cfg, repo, issue, pr, st, approver, migrationPr);
+    if (r === "infra") { st.retryAt = Date.now() + 30 * 60_000; saveState(cfg, state); }
     return; // höchstens ein Merge pro Durchlauf
   }
 }
@@ -422,7 +424,7 @@ async function rework(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, why: strin
   ctx.log("merge:rework", { repo, issue: issue.number, why: why.slice(0, 300) });
 }
 
-async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { number: number; url: string; title: string; headRefOid: string; headRefName: string }, st: PrState, approver: string | null, migrationPr = false) {
+async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { number: number; url: string; title: string; headRefOid: string; headRefName: string }, st: PrState, approver: string | null, migrationPr = false): Promise<"infra" | void> {
   const migDir = migDirOf(cfg);
   const journalPath = `${migDir}/meta/_journal.json`;
   const root = join(cfg.dataDir, "merge", repo.replace("/", "__"));
@@ -498,12 +500,21 @@ async function mergeOne(ctx: Ctx, cfg: Cfg, repo: string, issue: Issue, pr: { nu
     await ctx.run(["chown", "-R", `${ctx.containerUid}:${ctx.containerUid}`, root]);
     const name = "sf-merge-check";
     await ctx.run(["docker", "rm", "-f", name]).catch(() => {});
+    // Vorschauen anhalten, damit der Build den Speicher hat; syncPreviews startet sie im nächsten Durchlauf neu
+    const previews = (await ctx.run(["docker", "ps", "-q", "--filter", "label=sf.preview=1"]).catch(() => "")).split("\n").map((x) => x.trim()).filter(Boolean);
+    if (previews.length) { await ctx.run(["docker", "stop", ...previews]).catch(() => {}); ctx.log("merge:previews-stopped", { repo, count: previews.length }); }
     const out = await ctx.run(["docker", "run", "--rm", "--name", name, ...ctx.limits, "-v", `${root}:/work`, "--entrypoint", "bash",
       await ctx.imageFor(repo), "-lc", `cd /work/repo && ${setup.install ?? "true"} && factory-verify`], { timeoutMs: 40 * 60_000 })
       .catch((e) => { ctx.run(["docker", "rm", "-f", name]).catch(() => {}); return `FEHLER ${String(e)}`; });
     let verify: any = null;
     try { verify = JSON.parse(ctx.readJobFile(join(root, "verify.json"), 200_000) ?? ""); } catch {}
     const head = (await git(["rev-parse", "HEAD"])).trim();
+    const killed = /SIGKILL|Forced quit|exit(?:ed)? (?:with )?(?:code )?137|out of memory/i.test(out + JSON.stringify(verify?.results ?? []));
+    if (killed || (!verify && out.startsWith("FEHLER"))) {
+      // Server-Problem (Speicher, Zeitlimit, Docker), kein Fehler im PR: nicht an die Entwicklung zurückgeben, später erneut
+      ctx.log("merge:infra", { repo, pr: pr.number, tail: out.slice(-400) });
+      return "infra";
+    }
     if (!verify || verify.ok !== true || verify.sha !== head) {
       const failed = (verify?.results ?? []).filter((r: any) => r.exit !== 0).map((r: any) => `**${r.name}** (\`${r.cmd}\`):\n\`\`\`\n${String(r.tail).replace(/```/g, "'''").slice(-1500)}\n\`\`\``).join("\n\n");
       return rework(ctx, cfg, repo, issue, `Nach dem Einholen von main sind die Checks nicht grün.\n\n${failed || "```\n" + out.slice(-1500).replace(/```/g, "'''") + "\n```"}`);
