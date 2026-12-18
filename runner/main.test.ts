@@ -380,4 +380,7 @@ test("latestApproval und prFingerprint: Freigabe bleibt bei reinem Einholen von 
   const f1 = prFingerprint(d("0066", "FEAT-1 Review", "neu", "@@ -1,2 +1,2 @@"));
   assert.equal(prFingerprint(d("0068", "FEAT-1 Fertig", "neu", "@@ -9,2 +9,2 @@")), f1);
   assert.notEqual(prFingerprint(d("0066", "FEAT-1 Review", "anders", "@@ -1,2 +1,2 @@")), f1);
+  const doc = (n: string) => `diff --git a/features/FEAT-1-x/qa-report.md b/features/FEAT-1-x/qa-report.md\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-alt\n+Migration ${n}\n`;
+  assert.equal(prFingerprint(d("0068", "FEAT-1 Fertig", "neu", "@@ -9,2 +9,2 @@") + doc("0068")), f1);
+  assert.notEqual(prFingerprint(d("0066", "FEAT-1 Review", "neu", "@@ -1,2 +1,2 @@") + "diff --git a/src/y.md b/src/y.md\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n+neu\n"), f1);
 });

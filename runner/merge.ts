@@ -175,7 +175,7 @@ export function latestApproval(
 
 /**
  * Fingerabdruck des Inhalts eines PRs (Diff gegen main). Unberücksichtigt bleibt, was beim Einholen von main
- * ohnehin neu entsteht: features/INDEX.md, Journal und Snapshots der Migrationen, die Nummer im Migrationsnamen,
+ * ohnehin neu entsteht: Markdown unter features/ (INDEX.md, Spec, Design, QA-Bericht), Journal und Snapshots der Migrationen, die Nummer im Migrationsnamen,
  * Zeilennummern und Kontextzeilen. Gleicher Fingerabdruck = gleicher Inhalt, eine Freigabe bleibt gültig.
  */
 export function prFingerprint(diff: string, migDir = "drizzle/migrations"): string {
@@ -185,7 +185,7 @@ export function prFingerprint(diff: string, migDir = "drizzle/migrations"): stri
     const m = line.match(/^diff --git a\/(\S+) b\/(\S+)/);
     if (m) {
       const path = m[2];
-      const skip = path === INDEX_PATH || path.startsWith(`${migDir}/meta/`);
+      const skip = path === INDEX_PATH || path.startsWith(`${migDir}/meta/`) || /^features\/.*\.md$/.test(path);
       cur = skip ? null : [`F ${path.startsWith(migDir + "/") ? path.replace(/\/\d{4}_/, "/") : path}`];
       if (cur) files.push(cur);
       continue;
