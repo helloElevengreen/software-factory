@@ -8,6 +8,7 @@ import {
   rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { join } from "node:path";
+import { mergeQueue, syncMigrations, type AutoMergeConfig, type Ctx as MergeCtx } from "./merge.ts";
 
 export type Config = {
   repos: string[];
@@ -36,6 +37,8 @@ export type Config = {
   migrationPaths?: string[];
   /** Label, das ein Mensch nach dem Ausführen der Migrationen an das Issue der Voraussetzung setzt. Standard: "migriert" */
   migratedLabel?: string;
+  /** Merge-Warteschlange: nach bestandener Abnahme automatisch mergen und Migrationen gegen TEST ausführen (siehe merge.ts) */
+  autoMerge?: AutoMergeConfig;
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -195,7 +198,7 @@ export function reworksSinceApproval(issue: Issue): number {
   let n = 0;
   for (const c of issue.comments.filter(isFactoryComment)) {
     if (c.body.includes(`${MARK}approved:`) || c.body.includes(`${MARK}review:`)) n = 0;
-    else if (c.body.includes(`${MARK}rework:`)) n++;
+    else if (c.body.includes(`${MARK}rework:`) && !c.body.includes(`${MARK}rework:merge`) && !c.body.includes(`${MARK}rework:migration`)) n++;
   }
   return n;
 }
@@ -204,7 +207,8 @@ export function reworksSinceApproval(issue: Issue): number {
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
   issue.comments.forEach((c, i) => { if (isFactoryComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
+  // "/freigabe" ist eine Merge-Freigabe, keine Antwort und kein Änderungswunsch
+  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && !/^\/freigabe\b/i.test(c.body.trim()) && isTrusted(cfg, loginOf(c)));
 }
 
 async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
@@ -361,7 +365,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     answer: "Fortsetzung nach einer Antwort des Menschen (siehe letzte Kommentare)",
     "change-request": `Änderungswunsch zum offenen PR ${prUrl ?? ""} (siehe letzte Kommentare). Arbeite auf demselben Branch weiter, keinen neuen PR öffnen.`,
     retry: "Erneuter Versuch nach einem Fehler (siehe letzte Kommentare für Hinweise)",
-    rework: `Rückgabe aus der Abnahme: Behebe die Befunde aus dem letzten Kommentar „Abnahme nicht bestanden" am offenen PR ${prUrl ?? ""}.`,
+    rework: `Rückgabe aus der Abnahme: Mach weiter nach dem letzten Kommentar der Factory („Abnahme nicht bestanden", „Merge nicht möglich" oder „Migration … ausgeführt")${prUrl ? ` am offenen PR ${prUrl}` : ""}.`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
   const comments = issue.comments.map((c) => {
@@ -730,11 +734,30 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (legacy) await setStage(repo, issue, legacy);
   }
 
+  const mctx: MergeCtx = {
+    run, gh, log, comment, setStage, stageOf, readJobFile,
+    syncBoard: (url, status) => syncBoard(cfg, url, status),
+    imageFor: (r) => imageFor(cfg, r), limits: agentLimits(cfg),
+    containerUid: CONTAINER_UID, factoryLogin: FACTORY_LOGIN, mark: MARK,
+    hasOpenRequest: (i) => humanCommentsSinceFactory(cfg, i).length > 0,
+  };
+  // Migrationen von main, die TEST fehlen (auch nach einem Merge von Hand), ausführen
+  const inSync = cfg.autoMerge?.enabled
+    ? (await syncMigrations(mctx, cfg, repo).catch((e) => { log("migration:error", { repo, error: String(e) }); return { ok: false }; })).ok
+    : false;
+
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
-    if (await findPr(repo, issue.number, "merged")) {
+    const merged = await findPr(repo, issue.number, "merged");
+    if (merged) {
+      const migrated = cfg.migratedLabel ?? "migriert";
+      if (inSync && !issue.labels.some((l) => l.name === migrated)) {
+        const files = (await gh(["pr", "diff", String(merged.number), "-R", repo, "--name-only"])).split("\n");
+        const paths = cfg.migrationPaths ?? DEFAULT_MIGRATION_PATHS;
+        if (files.some((f) => paths.some((p) => f.startsWith(p)))) await gh(["issue", "edit", String(issue.number), "-R", repo, "--add-label", migrated]);
+      }
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -743,6 +766,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       log("job:done", { repo, issue: issue.number });
     }
   }
+
+  // Merge-Warteschlange: höchstens ein PR pro Durchlauf, vor neuen Agent-Läufen (Merges sind der Engpass)
+  try { await mergeQueue(mctx, cfg, repo, issues, slots); }
+  catch (e) { log("merge:error", { repo, error: String(e).slice(0, 800) }); }
 
   for (const issue of issues) {
     const status = stageOf(issue);
