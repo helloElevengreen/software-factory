@@ -271,7 +271,7 @@ async function withDb<T>(cfg: Cfg, fn: (sql: any) => Promise<T>): Promise<T> {
   const url = env.match(/^TEST_DB_URL=(.*)$/m)?.[1]?.trim();
   if (!url) throw new Error("TEST_DB_URL fehlt");
   const { SQL } = await import("bun");
-  const sql = new SQL(url);
+  const sql = new SQL(url, { max: 1, idleTimeout: 5, connectionTimeout: 15 }); // Rolle factory_migrator hat ein Verbindungslimit von 3
   try { return await fn(sql); } finally { await sql.close(); }
 }
 const appliedHashes = (cfg: Cfg) => withDb(cfg, async (sql) => new Set<string>((await sql`select hash from factory_ops.applied()`).map((r: any) => r.hash)));
